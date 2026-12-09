@@ -29,6 +29,15 @@ interface MonthStat {
   categories: CategoryStat[];
 }
 
+interface StatsSummary {
+  totals: CurrencyAmount[];
+  categories: CategoryStat[];
+}
+
+type ViewMode = "month" | "year" | "period";
+
+const PERIOD_STORAGE_KEY = "finfast-statistics-period";
+
 const expenseStore = useExpenseStore().value!;
 const categoryStore = useCategoryStore().value!;
 const currencyStore = useCurrencyStore();
@@ -38,80 +47,120 @@ onMounted(() => {
   void expenseStore.refreshExpenses();
 });
 
+function toDateInputValue(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function isValidDateInput(value: unknown): value is string {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+    !Number.isNaN(parseDate(value).getTime());
+}
+
+function getInitialPeriod(): { start: string; end: string } {
+  const today = new Date();
+  const defaultPeriod = {
+    start: toDateInputValue(new Date(today.getFullYear(), today.getMonth(), 1)),
+    end: toDateInputValue(today),
+  };
+
+  try {
+    const saved = localStorage.getItem(PERIOD_STORAGE_KEY);
+    if (saved) {
+      const parsed: unknown = JSON.parse(saved);
+      if (
+        typeof parsed === "object" && parsed !== null &&
+        "start" in parsed && "end" in parsed &&
+        isValidDateInput(parsed.start) && isValidDateInput(parsed.end)
+      ) {
+        return { start: parsed.start, end: parsed.end };
+      }
+    }
+  } catch {
+    // Ignore unavailable or malformed persisted preferences.
+  }
+
+  return defaultPeriod;
+}
+
+const initialPeriod = getInitialPeriod();
+const viewMode = ref<ViewMode>("month");
+const periodStart = ref(initialPeriod.start);
+const periodEnd = ref(initialPeriod.end);
 const selectedMonthIndex = ref(0);
+const selectedYearIndex = ref(0);
 const expandedCategoryId = ref<string | null>(null);
+
+watch([periodStart, periodEnd], ([start, end]) => {
+  localStorage.setItem(PERIOD_STORAGE_KEY, JSON.stringify({ start, end }));
+});
 
 const activeExpenses = computed(() =>
   expenseStore.expenses.filter((expense) => !expense.deletedAt),
 );
 
+function summarizeExpenses(expenses: Expense[]): StatsSummary {
+  const totals = new Map<CurrencyCode, number>();
+  const categoryTotals = new Map<string, Map<CurrencyCode, number>>();
+
+  expenses.forEach((expense) => {
+    const categoryId = expense.customCategoryId ?? expense.categoryId ?? "__uncategorized__";
+    const currency = expense.currency ?? DEFAULT_CURRENCY;
+    const amounts = categoryTotals.get(categoryId) ?? new Map<CurrencyCode, number>();
+    amounts.set(currency, (amounts.get(currency) ?? 0) + expense.amount);
+    categoryTotals.set(categoryId, amounts);
+    totals.set(currency, (totals.get(currency) ?? 0) + expense.amount);
+  });
+
+  const categories = [...categoryTotals.entries()].map(([id, amounts]) => {
+    const category = id === "__uncategorized__"
+      ? categoryStore.getCategoryDisplay(undefined)
+      : categoryStore.getCategoryDisplay(id);
+
+    return {
+      id,
+      name: category.name,
+      icon: category.icon,
+      color: category.color,
+      amounts: CURRENCY_OPTIONS.flatMap(({ code }) => {
+        const amount = amounts.get(code);
+        return amount === undefined ? [] : [{ currency: code, amount }];
+      }),
+    };
+  });
+
+  return {
+    totals: CURRENCY_OPTIONS.flatMap(({ code }) => {
+      const amount = totals.get(code);
+      return amount === undefined ? [] : [{ currency: code, amount }];
+    }),
+    categories,
+  };
+}
+
 const months = computed<MonthStat[]>(() => {
-  const monthGroups = new Map<
-    string,
-    {
-      year: number;
-      month: number;
-      categories: Map<string, Map<CurrencyCode, number>>;
-    }
-  >();
+  const monthGroups = new Map<string, { year: number; month: number; expenses: Expense[] }>();
 
   activeExpenses.value.forEach((expense) => {
     const date = parseDate(expense.paymentDate ?? expense.createdAt);
-    if (Number.isNaN(date.getTime())) {
-      return;
-    }
+    if (Number.isNaN(date.getTime())) return;
 
     const year = date.getFullYear();
     const month = date.getMonth() + 1;
     const monthKey = `${year}-${String(month).padStart(2, "0")}`;
-    const categoryId = expense.customCategoryId ?? expense.categoryId ?? "__uncategorized__";
-    const group = monthGroups.get(monthKey) ?? {
-      year,
-      month,
-      categories: new Map<string, Map<CurrencyCode, number>>(),
-    };
-    const currency = expense.currency ?? DEFAULT_CURRENCY;
-    const categoryTotals = group.categories.get(categoryId) ?? new Map<CurrencyCode, number>();
-    categoryTotals.set(currency, (categoryTotals.get(currency) ?? 0) + expense.amount);
-    group.categories.set(categoryId, categoryTotals);
+    const group = monthGroups.get(monthKey) ?? { year, month, expenses: [] };
+    group.expenses.push(expense);
     monthGroups.set(monthKey, group);
   });
 
   return [...monthGroups.values()]
     .sort((a, b) => b.year - a.year || b.month - a.month)
-    .map((group) => {
-      const totals = new Map<CurrencyCode, number>();
-      const categories = [...group.categories.entries()].map(([id, currencyTotals]) => {
-        currencyTotals.forEach((amount, currency) => {
-          totals.set(currency, (totals.get(currency) ?? 0) + amount);
-        });
-        const category =
-          id === "__uncategorized__"
-            ? categoryStore.getCategoryDisplay(undefined)
-            : categoryStore.getCategoryDisplay(id);
-
-        return {
-          id,
-          name: category.name,
-          icon: category.icon,
-          color: category.color,
-          amounts: CURRENCY_OPTIONS.flatMap(({ code }) => {
-            const amount = currencyTotals.get(code);
-            return amount === undefined ? [] : [{ currency: code, amount }];
-          }),
-        };
-      });
-      return {
-        year: group.year,
-        month: group.month,
-        totals: CURRENCY_OPTIONS.flatMap(({ code }) => {
-          const amount = totals.get(code);
-          return amount === undefined ? [] : [{ currency: code, amount }];
-        }),
-        categories,
-      };
-    });
+    .map((group) => ({ year: group.year, month: group.month, ...summarizeExpenses(group.expenses) }));
 });
+
+const years = computed(() => [...new Set(months.value.map(({ year }) => year))].sort((a, b) => b - a));
 
 watch(months, (value) => {
   if (selectedMonthIndex.value >= value.length) {
@@ -119,22 +168,76 @@ watch(months, (value) => {
   }
 });
 
-const currentMonth = computed(() => months.value[selectedMonthIndex.value]);
-
-const monthName = computed(() => {
-  if (!currentMonth.value) {
-    return t("stats.noData");
+watch(years, (value) => {
+  if (selectedYearIndex.value >= value.length) {
+    selectedYearIndex.value = Math.max(value.length - 1, 0);
   }
-
-  return formatMonthName(
-    currentMonth.value.year,
-    currentMonth.value.month,
-    locale.value === "ru" ? "ru" : "en",
-  );
 });
 
+const currentMonth = computed(() => months.value[selectedMonthIndex.value]);
+const currentYear = computed(() => years.value[selectedYearIndex.value]);
+
+const selectedExpenses = computed(() => {
+  if (viewMode.value === "month" && currentMonth.value) {
+    return activeExpenses.value.filter((expense) => {
+      const date = parseDate(expense.paymentDate ?? expense.createdAt);
+      return date.getFullYear() === currentMonth.value!.year && date.getMonth() + 1 === currentMonth.value!.month;
+    });
+  }
+
+  if (viewMode.value === "year" && currentYear.value !== undefined) {
+    return activeExpenses.value.filter((expense) =>
+      parseDate(expense.paymentDate ?? expense.createdAt).getFullYear() === currentYear.value,
+    );
+  }
+
+  if (viewMode.value === "period") {
+    if (!isValidDateInput(periodStart.value) || !isValidDateInput(periodEnd.value)) return [];
+    const start = parseDate(periodStart.value);
+    const end = parseDate(periodEnd.value);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || start > end) return [];
+    start.setHours(0, 0, 0, 0);
+    end.setHours(23, 59, 59, 999);
+    return activeExpenses.value.filter((expense) => {
+      const date = parseDate(expense.paymentDate ?? expense.createdAt);
+      return !Number.isNaN(date.getTime()) && date >= start && date <= end;
+    });
+  }
+
+  return [];
+});
+
+const currentStats = computed(() => summarizeExpenses(selectedExpenses.value));
+
+const selectionTitle = computed(() => {
+  if (viewMode.value === "month") {
+    if (!currentMonth.value) return t("stats.noData");
+    return formatMonthName(currentMonth.value.year, currentMonth.value.month, locale.value === "ru" ? "ru" : "en");
+  }
+  if (viewMode.value === "year") return currentYear.value?.toString() ?? t("stats.noData");
+  if (!isValidDateInput(periodStart.value) || !isValidDateInput(periodEnd.value)) return t("stats.noData");
+  return t("stats.periodRange", {
+    from: parseDate(periodStart.value).toLocaleDateString(locale.value === "ru" ? "ru-RU" : "en-US"),
+    to: parseDate(periodEnd.value).toLocaleDateString(locale.value === "ru" ? "ru-RU" : "en-US"),
+  });
+});
+
+const totalCaption = computed(() => {
+  const prefix = viewMode.value === "month"
+    ? t("stats.forMonth")
+    : viewMode.value === "year" ? t("stats.forYear") : t("stats.forPeriod");
+  return `${prefix} ${selectionTitle.value}`;
+});
+
+const canGoPrevious = computed(() => viewMode.value === "month"
+  ? selectedMonthIndex.value < months.value.length - 1
+  : selectedYearIndex.value < years.value.length - 1);
+const canGoNext = computed(() => viewMode.value === "month"
+  ? selectedMonthIndex.value > 0
+  : selectedYearIndex.value > 0);
+
 const sortedCategories = computed(() => {
-  return [...(currentMonth.value?.categories ?? [])].sort(
+  return [...currentStats.value.categories].sort(
     (a, b) =>
       (b.amounts.find((amount) => amount.currency === currencyStore.currency)?.amount ?? 0) -
       (a.amounts.find((amount) => amount.currency === currencyStore.currency)?.amount ?? 0) ||
@@ -142,20 +245,24 @@ const sortedCategories = computed(() => {
   );
 });
 
-function previousMonth() {
-  if (selectedMonthIndex.value < months.value.length - 1) {
+function previousSelection() {
+  if (viewMode.value === "month" && selectedMonthIndex.value < months.value.length - 1) {
     selectedMonthIndex.value++;
+  } else if (viewMode.value === "year" && selectedYearIndex.value < years.value.length - 1) {
+    selectedYearIndex.value++;
   }
 }
 
-function nextMonth() {
-  if (selectedMonthIndex.value > 0) {
+function nextSelection() {
+  if (viewMode.value === "month" && selectedMonthIndex.value > 0) {
     selectedMonthIndex.value--;
+  } else if (viewMode.value === "year" && selectedYearIndex.value > 0) {
+    selectedYearIndex.value--;
   }
 }
 
 function getPercentage(amount: number, currency: CurrencyCode) {
-  const total = currentMonth.value?.totals.find((item) => item.currency === currency)?.amount ?? 0;
+  const total = currentStats.value.totals.find((item) => item.currency === currency)?.amount ?? 0;
   if (!total) {
     return 0;
   }
@@ -168,19 +275,9 @@ function getExpenseCategoryId(expense: Expense): string {
 }
 
 function getCategoryExpenses(categoryId: string): Expense[] {
-  if (!currentMonth.value) {
-    return [];
-  }
-
-  return activeExpenses.value
+  return selectedExpenses.value
     .filter((expense) => {
-      const date = parseDate(expense.paymentDate ?? expense.createdAt);
-      return (
-        !Number.isNaN(date.getTime()) &&
-        date.getFullYear() === currentMonth.value!.year &&
-        date.getMonth() + 1 === currentMonth.value!.month &&
-        getExpenseCategoryId(expense) === categoryId
-      );
+      return getExpenseCategoryId(expense) === categoryId;
     })
     .sort((a, b) => {
       const dateDifference =
@@ -198,7 +295,9 @@ function toggleCategory(categoryId: string) {
 function formatExpenseDate(expense: Expense): string {
   return parseDate(expense.paymentDate ?? expense.createdAt).toLocaleDateString(
     locale.value === "ru" ? "ru-RU" : "en-US",
-    { day: "numeric", month: "long" },
+    viewMode.value === "month"
+      ? { day: "numeric", month: "long" }
+      : { day: "numeric", month: "long", year: "numeric" },
   );
 }
 </script>
@@ -215,25 +314,58 @@ function formatExpenseDate(expense: Expense): string {
         </div>
       </div>
 
-      <!-- Month selector -->
-      <v-card rounded="xl" elevation="0" class="month-selector mb-5">
+      <v-btn-toggle
+        v-model="viewMode"
+        mandatory
+        color="primary"
+        class="mode-selector mb-4"
+        :aria-label="t('stats.modeLabel')"
+      >
+        <v-btn value="month">{{ t("stats.month") }}</v-btn>
+        <v-btn value="year">{{ t("stats.year") }}</v-btn>
+        <v-btn value="period">{{ t("stats.period") }}</v-btn>
+      </v-btn-toggle>
+
+      <!-- Month or year selector -->
+      <v-card v-if="viewMode !== 'period'" rounded="xl" elevation="0" class="month-selector mb-5">
         <v-card-text class="d-flex align-center justify-space-between pa-3">
           <v-btn
             icon="mdi-chevron-left"
             variant="text"
-            :disabled="selectedMonthIndex >= months.length - 1"
-            @click="previousMonth"
+            :disabled="!canGoPrevious"
+            @click="previousSelection"
           />
 
           <div class="month-name">
-            {{ monthName }}
+            {{ selectionTitle }}
           </div>
 
           <v-btn
             icon="mdi-chevron-right"
             variant="text"
-            :disabled="selectedMonthIndex <= 0"
-            @click="nextMonth"
+            :disabled="!canGoNext"
+            @click="nextSelection"
+          />
+        </v-card-text>
+      </v-card>
+
+      <v-card v-else rounded="xl" elevation="0" class="month-selector period-selector mb-5">
+        <v-card-text class="period-fields pa-4">
+          <v-text-field
+            v-model="periodStart"
+            type="date"
+            :label="t('stats.startDate')"
+            variant="outlined"
+            density="comfortable"
+            hide-details
+          />
+          <v-text-field
+            v-model="periodEnd"
+            type="date"
+            :label="t('stats.endDate')"
+            variant="outlined"
+            density="comfortable"
+            hide-details
           />
         </v-card-text>
       </v-card>
@@ -243,14 +375,14 @@ function formatExpenseDate(expense: Expense): string {
         <v-card-text class="pa-6">
           <div class="total-label">{{ t("stats.total") }}</div>
 
-          <div v-if="currentMonth?.totals.length" class="total-amount-list">
-            <div v-for="total in currentMonth.totals" :key="total.currency" class="total-amount">
+          <div v-if="currentStats.totals.length" class="total-amount-list">
+            <div v-for="total in currentStats.totals" :key="total.currency" class="total-amount">
               <CurrencyAmount :amount="total.amount" :currency="total.currency" :symbol-size="15" />
             </div>
           </div>
           <div v-else class="total-amount">—</div>
 
-          <div class="total-caption">{{ t("stats.forMonth") }} {{ monthName }}</div>
+          <div class="total-caption">{{ totalCaption }}</div>
         </v-card-text>
       </v-card>
 
@@ -379,7 +511,23 @@ function formatExpenseDate(expense: Expense): string {
 </template>
 
 <style scoped>
-/* Month */
+/* Selectors */
+
+.mode-selector {
+  display: flex;
+  width: 100%;
+  padding: 4px;
+  overflow: hidden;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  border-radius: 999px;
+  background: rgb(var(--v-theme-surface));
+}
+
+.mode-selector :deep(.v-btn) {
+  flex: 1;
+  min-height: 40px;
+  border-radius: 999px !important;
+}
 
 .month-selector {
   background: rgb(var(--v-theme-surface));
@@ -390,6 +538,12 @@ function formatExpenseDate(expense: Expense): string {
   font-size: 16px;
   font-weight: 600;
   text-transform: capitalize;
+}
+
+.period-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
 }
 
 /* Total */
@@ -618,6 +772,10 @@ function formatExpenseDate(expense: Expense): string {
 
   .total-amount {
     font-size: 36px;
+  }
+
+  .period-fields {
+    grid-template-columns: 1fr;
   }
 
   .category-amount {
