@@ -4,7 +4,7 @@ export const SYSTEM_CATEGORIES: Category[] = [
   {
     id: 'food',
     name: 'Food',
-    icon: 'mdi-food',
+    icon: 'mdi-silverware-fork-knife',
     color: '#FF7043',
     system: true,
   },
