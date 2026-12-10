@@ -18,14 +18,14 @@ const emit = defineEmits<{
 const categoryStore = useCategoryStore().value!
 const categoryOrderStore = useCategoryOrderStore().value!
 
-const categoryOrder: string[] | null = categoryOrderStore.getCategoryOrder();
+const categoryOrder = computed(() => categoryOrderStore.getCategoryOrder())
 
-const displayedCategories = computed(() => 
+const displayedCategories = computed(() =>
   sortBy(
     categoryStore.availableCategories,
     (category) => {
-      const index = categoryOrder?.indexOf(category.id) ?? -1;
-      return index === -1 ? Infinity : index;
+      const index = categoryOrder.value.indexOf(category.id)
+      return index === -1 ? Infinity : index
     },
   )
 )
